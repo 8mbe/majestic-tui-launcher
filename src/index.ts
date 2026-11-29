@@ -1,0 +1,452 @@
+import { parseArgs } from "node:util";
+import { homedir } from "node:os";
+import { join, resolve } from "node:path";
+import { connect, doctor, installationPath, type AuthState, type Backend, type Captcha, type GameState, type Mod, type Result, type Server } from "./backend";
+import { solveCaptcha } from "./captcha";
+import { configPath, mergeOptions, readConfig } from "./config";
+import { connectLinux, linuxDoctor, linuxLaunch } from "./linux";
+import { openUrl } from "./runtime";
+import { setup } from "./setup";
+import { clean, Terminal } from "./terminal";
+import { checkRelease, downloadRelease, prepareBundle, releaseStatus } from "./updates";
+
+type Installation = { path: string; source: "steam" | "epic" | "rockstar" | "custom" };
+type Progress = { fraction: number; bytesTotal: number; bytesDownloaded: number; verifying?: boolean; totalFiles?: number };
+
+const phases: Record<string, string> = {
+  preflight: "Checking the GTA V installation",
+  serverConnect: "Contacting the selected server",
+  downloading: "Checking and updating multiplayer files",
+  preparingBackup: "Preparing the game backup",
+  serverFiles: "Checking and updating server files",
+  patching: "Starting GTA V",
+  running: "Game started",
+};
+
+function errorMessage(error: unknown) {
+  const message = clean(error instanceof Error ? error.message : String(error));
+  switch (message.toUpperCase()) {
+    case "UNAUTHORIZED": return "Majestic rejected sign-in or the session expired. Try Sign in again.";
+    case "VALIDATION": return "Majestic rejected the details. Check the values and try again.";
+    case "INTERNAL": return "The launcher operation failed. Check your connection and try again.";
+    default: return message;
+  }
+}
+
+async function requireSignIn(app: Backend, ui: Terminal) {
+  const state = await app.invoke<AuthState>("auth:get-state");
+  return state.state === "signed-in" || await signIn(app, ui);
+}
+
+async function signIn(app: Backend, ui: Terminal) {
+  const email = await ui.ask("Majestic ID", "Email or login", { max: 256 });
+  if (email === undefined) return false;
+  const password = await ui.ask("Majestic ID", "Password", { secret: true, max: 1024 });
+  if (password === undefined) return false;
+  ui.status("Majestic ID", "Checking whether verification is required…");
+  const config = await app.invoke<Captcha>("auth:get-captcha-type", { action: "login" });
+  const captcha = config.type === "none" ? undefined : await ui.cancellable(signal =>
+    solveCaptcha(config, signal, url => ui.status(
+      "Majestic ID", `Complete verification in your browser.\n${url}`, "Esc Cancel",
+    )),
+  );
+  ui.status("Majestic ID", "Signing in…");
+  let state = await app.invoke<AuthState>("auth:login", { email: email.trim(), password, captcha, rememberMe: true, foreignDevice: false });
+  try {
+    while (state.state === "requires-2fa" || state.state === "requires-email-confirm") {
+      const challenge = state.twoFa;
+      const phone = challenge?.via === "totp";
+      const code = await ui.ask("Majestic ID", phone ? "Authenticator code" : `Email confirmation code${challenge?.maskedEmail ? " for " + challenge.maskedEmail : ""}`, { max: 32 });
+      if (code === undefined) return false;
+      ui.status("Majestic ID", "Verifying code…");
+      try {
+        state = challenge
+          ? await app.invoke<AuthState>("auth:confirm-2fa", { challengeId: challenge.challengeId, code: code.trim() })
+          : await app.invoke<AuthState>("auth:register-confirm-email", { code: code.trim() });
+      } catch (error) {
+        const retry = await ui.choose("Majestic ID", [{ value: true, label: "Enter the code again" }], { message: errorMessage(error) });
+        if (!retry) return false;
+      }
+    }
+    if (state.state !== "signed-in") throw new Error("Majestic ID sign-in did not finish. Try again.");
+    return true;
+  } finally {
+    if (state.state === "requires-2fa") await app.invoke("auth:cancel-2fa");
+  }
+}
+
+async function confirmAgreements(app: Backend, ui: Terminal) {
+  const status = await app.invoke<{ state: "accepted" } | { state: "required"; pack: string }>("agreements:check");
+  if (status.state === "accepted") return true;
+  const url = "https://majestic-rp.ru/user-agreement.pdf";
+  const decision = await ui.choose("Majestic RP terms", [
+    { value: "read", label: "Read the terms in your browser" },
+    { value: "accept", label: "Accept and continue" },
+  ], { message: "Majestic requires your acceptance before joining." });
+  if (decision === undefined) return false;
+  if (decision === "read") {
+    await openUrl(url);
+    const accepted = await ui.choose("Majestic RP terms", [{ value: true, label: "Accept and continue" }], { message: url });
+    if (!accepted) return false;
+  }
+  ui.status("Majestic RP terms", "Saving your acceptance…");
+  await app.invoke("agreements:accept", { pack: status.pack });
+  const current = await app.invoke<{ state: string }>("agreements:check");
+  if (current.state !== "accepted") throw new Error("Majestic did not confirm your acceptance. Try again.");
+  return true;
+}
+
+function progressText(progress: Progress) {
+  const fraction = Math.min(1, Math.max(0, progress.fraction));
+  const percent = Math.round(fraction * 100);
+  if (progress.verifying) {
+    const total = progress.totalFiles;
+    const files = total ? `  ·  ${Math.round(fraction * total)} / ${total} files checked` : "";
+    return `Verifying  ${percent}%${files}`;
+  }
+  const mb = (bytes: number) => (bytes / 1024 ** 2).toFixed(1);
+  return `Downloading  ${percent}%  ·  ${mb(progress.bytesDownloaded)} / ${mb(progress.bytesTotal)} MiB`;
+}
+
+async function play(app: Backend, ui: Terminal, server: Server, forceVerify: boolean) {
+  if (!await requireSignIn(app, ui) || !await confirmAgreements(app, ui)) return false;
+  await app.assertOfficialLauncherClosed();
+  ui.status(server.name, "Preparing game files…");
+  await app.initializeFiles();
+  const storage = await app.invoke<{ folder: string | null; chosen: boolean }>("gamefolder:get");
+  if (!storage.chosen) {
+    await selectStorage(app, ui);
+    if (!(await app.invoke<{ chosen: boolean }>("gamefolder:get")).chosen) return false;
+  }
+  await app.initializeMods();
+  if (forceVerify) {
+    ui.status(server.name, "Resetting cached file verification…");
+    await app.invoke("maintenance:force-reverify");
+  }
+
+  let state: GameState = { kind: "preflight" };
+  let cancel: Promise<unknown> | undefined;
+  let lastStatus = "";
+  const showStatus = (detail?: string) => {
+    const label = phases[state.kind] ?? state.kind;
+    const status = detail ? `${label}\n${detail}` : label;
+    if (status === lastStatus) return;
+    lastStatus = status;
+    ui.status(server.name, status, "Esc Cancel");
+  };
+  const onState = app.subscribe<GameState>("game:state", current => {
+    state = current;
+    showStatus(current.phase?.replaceAll("_", " "));
+  });
+  const onProgress = app.subscribe<Progress>("downloads:progress", progress => showStatus(progressText(progress)));
+  try {
+    await ui.cancellable(async signal => {
+      const stop = () => { cancel ??= app.invoke("game:cancel").catch(() => {}); };
+      signal.addEventListener("abort", stop, { once: true });
+      try {
+        await app.invoke("game:play", {
+          serverId: server.id, serverIp: server.ip, serverName: server.name,
+          serverBranch: server.branch || "release", serverIsTest: server.isTest,
+        });
+        await cancel;
+      } finally {
+        signal.removeEventListener("abort", stop);
+      }
+    });
+    if (cancel && state.kind === "idle") return false;
+    if (state.kind === "running" || (state.kind === "exited" && state.success)) {
+      await app.invoke("storage:set-pref", { key: "settings.lastVisitedServerId", value: server.id }).catch(() => {});
+      return true;
+    }
+    throw new Error(state.message ?? state.reason ?? "The game did not report a successful handoff.");
+  } finally {
+    onState();
+    onProgress();
+  }
+}
+
+async function servers(app: Backend, ui: Terminal) {
+  ui.status("Servers", "Fetching the Majestic server list…");
+  const { servers } = await app.invoke<{ servers: Server[] }>("masterlist:refresh");
+  const last = await app.invoke<string | null>("storage:get-pref", { key: "settings.lastVisitedServerId", defaultValue: null });
+  const visible = servers.filter(server => server.showInLauncher && !server.isTest);
+  const sorted = [...visible.filter(server => server.id === last), ...visible.filter(server => server.id !== last)];
+  const server = await ui.choose("Servers", sorted.map(value => ({
+    value, label: value.name, detail: `${value.status === "online" ? `${value.players} online` : value.status}${value.id === last ? "  ·  Last played" : ""}`,
+  })), { filter: true, empty: "No servers listed. Go back and reopen Servers to retry." });
+  if (!server) return false;
+  if (server.status !== "online") throw new Error(`${server.name} is currently ${server.status}. Choose an online server.`);
+  const action = await ui.choose(server.name, [
+    { value: "join", label: "Join", detail: "Check for updates and install required files" },
+    { value: "verify", label: "Verify files and join", detail: "Recheck files without the verification cache" },
+  ]);
+  return action !== undefined && play(app, ui, server, action === "verify");
+}
+
+function flattenMods(catalog: Mod[]) {
+  return catalog.flatMap(mod => {
+    const name = mod.title || mod.id;
+    return mod.parameters?.length ? mod.parameters.flatMap(variant => {
+      const label = variant.title ? `${name} / ${variant.title}` : name;
+      return variant.mods.length
+        ? variant.mods.map(child => ({ id: child.id, label: `${label} / ${child.title || child.id}` }))
+        : [{ id: variant.id, label }];
+    }) : [{ id: mod.id, label: name }];
+  });
+}
+
+async function mods(app: Backend, ui: Terminal) {
+  if (!await requireSignIn(app, ui)) return;
+  await app.assertOfficialLauncherClosed();
+  ui.status("Mods", "Reading the mod catalog and local install list…");
+  await app.initializeMods();
+  const catalog = await app.invoke<Mod[]>("mods:refresh-catalog");
+  const choices = new Map(flattenMods(catalog).map(entry => [entry.id, entry.label]));
+  let notice = catalog.length ? "" : "No catalog entries returned. Installed mods are listed below.";
+  while (true) {
+    const installed = await app.invoke<{ id: string }[]>("mods:list-installed");
+    const ids = new Set(installed.map(mod => mod.id));
+    const rows = new Map([...choices, ...installed.filter(mod => !choices.has(mod.id)).map(mod => [mod.id, mod.id] as const)]);
+    const choice = await ui.choose("Mods", [
+      { value: { id: "", label: "" }, label: "Check and apply mod updates" },
+      ...[...rows].map(([id, label]) => ({ value: { id, label }, label, detail: ids.has(id) ? "Installed" : id })),
+    ], { filter: true, message: notice });
+    if (!choice) return;
+    await app.assertOfficialLauncherClosed();
+    if (await app.invoke("game:is-process-alive")) throw new Error("Close GTA V before managing mods.");
+    if (!choice.id) {
+      ui.status("Mods", "Checking installed mods for updates…");
+      const result = await app.invoke<{ updated: string[]; removed: string[]; failed: unknown[] }>("mods:check-and-update");
+      notice = `${result.updated.length} updated, ${result.removed.length} removed, ${result.failed.length} failed.`;
+      continue;
+    }
+    const operation = ids.has(choice.id) ? "Uninstall" : "Install";
+    if (!await ui.choose(choice.label, [{ value: true, label: operation }])) continue;
+    ui.status(choice.label, operation === "Install" ? "Preparing the download…" : "Removing mod files…");
+    const off = app.subscribe<Progress>("mods:progress", progress => ui.status(choice.label, progressText(progress)));
+    try {
+      const result = await app.invoke<Result<void>>(`mods:${operation.toLowerCase()}`, { modId: choice.id });
+      notice = result.ok ? `${choice.label} ${operation === "Install" ? "installed" : "removed"}.`
+        : result.message ?? result.reason ?? "The mod operation failed.";
+    } finally { off(); }
+  }
+}
+
+async function files(app: Backend, ui: Terminal, mapPath: (path: string) => string) {
+  ui.status("Game files", "Reading install and storage settings…");
+  await app.initializeFiles();
+  let notice = "";
+  while (true) {
+    const current = await app.invoke<Installation | null>("gameinstall:get");
+    const folder = await app.invoke<{ folder: string | null }>("gamefolder:get");
+    const action = await ui.choose("Game files", [
+      { value: "detect", label: "Detect GTA V Legacy", detail: current?.path ?? "No install selected" },
+      { value: "path", label: "Enter a GTA V Legacy folder" },
+      { value: "storage", label: "Select multiplayer storage", detail: folder.folder ?? "Storage unavailable" },
+      { value: "permissions", label: "Repair file permissions" },
+      { value: "verify", label: "Verify files on the next launch" },
+    ], { message: notice });
+    if (!action) return;
+    if (action === "storage") {
+      notice = await selectStorage(app, ui) ?? "";
+      continue;
+    }
+    if (action === "verify" || action === "permissions") {
+      await app.assertOfficialLauncherClosed();
+      if (await app.invoke("game:is-process-alive")) throw new Error("Close GTA V before repairing its files.");
+      ui.status("Game files", action === "verify" ? "Refreshing verification state…" : "Repairing permissions…");
+      await app.invoke(action === "verify" ? "maintenance:force-reverify" : "maintenance:fix-permissions");
+      notice = action === "verify" ? "The next launch will verify game files." : "File permissions repaired.";
+      continue;
+    }
+    let install: Installation | undefined;
+    if (action === "detect") {
+      ui.status("Game files", "Looking for the Steam, Epic, and Rockstar installs…");
+      const found = await app.invoke<Installation[]>("gameinstall:detect");
+      install = await ui.choose("Detected GTA V installs", found.map(value => ({ value, label: value.path, detail: value.source })),
+        { empty: "No GTA V Legacy installation found. Enter its folder manually." });
+    } else {
+      const path = await ui.ask("Game files", "Full path to the GTA V Legacy folder");
+      if (path) install = { path: mapPath(path.trim().replace(/^"|"$/g, "")), source: "custom" };
+    }
+    if (!install) continue;
+    const result = await app.invoke<Result<void>>("gameinstall:set-path", install);
+    notice = result.ok ? "GTA V Legacy folder saved." : `Could not use that folder (${result.reason ?? "invalid folder"}).`;
+  }
+}
+
+async function selectStorage(app: Backend, ui: Terminal) {
+  await app.assertOfficialLauncherClosed();
+  if (await app.invoke("game:is-process-alive")) throw new Error("Close GTA V before changing its storage.");
+  ui.status("Multiplayer storage", "Looking for drives with room for Majestic files…");
+  const drives = await app.invoke<{ disk: string; suitable: boolean; installed: boolean; freeBytes: number | null }[]>("gamefolder:list-installable-disks");
+  const disk = await ui.choose("Multiplayer storage", drives.filter(drive => drive.suitable || drive.installed).map(drive => ({
+    value: drive.disk, label: drive.disk,
+    detail: drive.installed ? "Majestic files found" : drive.freeBytes === null ? undefined : `${Math.floor(drive.freeBytes / 1024 ** 3)} GiB free`,
+  })), { empty: "No eligible drives found. Free up space and try again." });
+  if (!disk) return;
+  ui.status("Multiplayer storage", "Checking the selected drive…");
+  const plan = await app.invoke<{ filesExist: boolean; fromDisk: string | null; fits: boolean; targetHasGame: boolean }>("gamefolder:migration-plan", { disk });
+  if (plan.fromDisk === disk || plan.targetHasGame || !plan.filesExist) {
+    const result = await app.invoke<Result<void>>("gamefolder:set-disk", { disk, explicit: true });
+    return result.ok ? `Multiplayer storage set to ${disk}.` : `Cannot use ${disk} (${result.reason}).`;
+  }
+  if (!plan.fits) return `There is not enough space on ${disk}.`;
+  if (!await ui.choose("Multiplayer storage", [{ value: true, label: `Move Majestic files to ${disk}` }], { message: "This moves your existing multiplayer files." })) return;
+  ui.status("Multiplayer storage", "Preparing to move files…", "Esc Cancel");
+  const off = app.subscribe<{ fraction: number }>("gamefolder:migration-progress", progress =>
+    ui.status("Multiplayer storage", `Moving files  ${Math.round(progress.fraction * 100)}%`, "Esc Cancel"),
+  );
+  try {
+    const result = await ui.cancellable(async signal => {
+      const stop = () => { void app.invoke("gamefolder:migration-cancel").catch(() => {}); };
+      signal.addEventListener("abort", stop, { once: true });
+      try { return await app.invoke<Result<void>>("gamefolder:migration-start", { disk }); }
+      finally { signal.removeEventListener("abort", stop); }
+    });
+    return result.ok ? `Multiplayer storage set to ${disk}.` : result.message ?? result.reason ?? "The files could not be moved.";
+  } finally { off(); }
+}
+
+async function updates(ui: Terminal) {
+  ui.status("Launcher updates", "Checking the Majestic release manifest…");
+  const release = await checkRelease();
+  const action = await ui.choose("Launcher updates", [
+    { value: "download", label: "Download and verify the official installer", detail: `${Math.ceil(release.size / 1024 ** 2)} MiB` },
+  ], { message: releaseStatus(release) });
+  if (!action) return;
+  const directory = await ui.ask("Launcher updates", `Save directory, for example ${join(homedir(), "Downloads")}`);
+  if (!directory) return;
+  ui.status("Launcher updates", "Starting the download…", "Esc Cancel");
+  let lastProgress = 0;
+  const path = await ui.cancellable(signal => downloadRelease(release, directory, signal, (bytes, total) => {
+    if (Date.now() - lastProgress < 125 && bytes !== total) return;
+    lastProgress = Date.now();
+    const status = bytes === total ? "Verifying the installer checksum…" :
+      progressText({ fraction: bytes / total, bytesTotal: total, bytesDownloaded: bytes });
+    ui.status("Launcher updates", status, "Esc Cancel");
+  }));
+  await ui.choose("Launcher updates", [{ value: true, label: "Back to launcher" }], {
+    message: `Checksum verified. Saved to ${path}`,
+  });
+}
+
+type Startup = { connect(): Promise<Backend>; mapPath(path: string): string; gta?: string };
+
+async function run(startup: Startup) {
+  const ui = new Terminal();
+  let app: Backend | undefined;
+  try {
+    ui.status("Launcher", "Verifying the installed Majestic backend…");
+    app = await startup.connect();
+    if (startup.gta) {
+      const result = await app.invoke<Result<void>>("gameinstall:set-path", { path: startup.mapPath(startup.gta), source: "custom" });
+      if (!result.ok) throw new Error(`Could not use the specified GTA V Legacy folder (${result.reason ?? "invalid folder"}).`);
+    }
+    let notice = "";
+    while (true) {
+      const account = await app.invoke<AuthState>("auth:get-state");
+      const action = await ui.choose("Launcher", [
+        { value: "servers", label: "Play · Servers" },
+        { value: "mods", label: "Mods" },
+        { value: "files", label: "Game files" },
+        { value: "updates", label: "Launcher updates" },
+        { value: "account", label: account.state === "signed-in" ? "Sign out" : "Sign in", detail: account.user?.nickname || "Majestic ID" },
+        { value: "quit", label: "Quit" },
+      ], { message: notice });
+      if (action === undefined || action === "quit") return;
+      notice = "";
+      try {
+        if (action === "servers" && await servers(app, ui)) return "GTA V started. Majestic TUI exited.";
+        if (action === "mods") await mods(app, ui);
+        if (action === "files") await files(app, ui, startup.mapPath);
+        if (action === "updates") await updates(ui);
+        if (action === "account") {
+          if (account.state === "signed-in") {
+            ui.status("Majestic ID", "Signing out…");
+            await app.invoke("auth:logout");
+            notice = "Signed out.";
+          } else if (await signIn(app, ui)) notice = "Signed in.";
+        }
+      } catch (error) { notice = errorMessage(error); }
+    }
+  } finally {
+    ui.close();
+    await app?.close();
+  }
+}
+
+async function main() {
+  const { values } = parseArgs({
+    options: {
+      launcher: { type: "string", short: "l" }, gta: { type: "string" },
+      "wine-bun": { type: "string" }, "wine-prefix": { type: "string" }, proton: { type: "string" },
+      "compat-data": { type: "string" }, "steam-root": { type: "string" },
+      "check-updates": { type: "boolean" }, "download-update": { type: "string" },
+      "prepare-backend": { type: "string" },
+      config: { type: "string" }, setup: { type: "boolean" },
+      doctor: { type: "boolean" }, help: { type: "boolean", short: "h" },
+    },
+  });
+  if (values.help) {
+    console.log(`Majestic TUI
+
+  bun --smol src/index.ts [--launcher <folder>] [--gta <folder>] [--doctor]
+  bun src/index.ts --setup [--config <file>]
+  bun --smol src/index.ts --wine-bun <bun.exe> --wine-prefix <folder> [--launcher <folder>]
+  bun --smol src/index.ts --wine-bun <bun.exe> --proton <folder> --compat-data <folder> [--gta <folder>]
+  bun src/index.ts --check-updates
+  bun src/index.ts --download-update <folder>
+  bun src/index.ts --prepare-backend <folder>
+
+Game operations use the verified Majestic Launcher 6.3.19 or 6.3.20 CIS backend.`);
+    return;
+  }
+  if (values["check-updates"] || values["download-update"] || values["prepare-backend"]) {
+    const release = await checkRelease();
+    console.log(releaseStatus(release));
+    if (values["download-update"]) {
+      console.log("Checksum verified. Saved to " + await downloadRelease(release, values["download-update"], AbortSignal.timeout(30 * 60_000)));
+    }
+    if (values["prepare-backend"]) {
+      console.log("Backend verified. Pass --launcher " + JSON.stringify(await prepareBundle(release, values["prepare-backend"])));
+    }
+    return;
+  }
+  if (process.platform === "linux") {
+    const path = values.config ? resolve(values.config) : configPath();
+    const saved = await readConfig(path);
+    const flags = {
+      launcher: values.launcher, windowsBun: values["wine-bun"], winePrefix: values["wine-prefix"],
+      proton: values.proton, compatData: values["compat-data"], steamRoot: values["steam-root"], gta: values.gta,
+    };
+    let settings = mergeOptions(saved ?? {}, flags);
+    const interactive = Boolean(process.stdin.isTTY && process.stdout.isTTY);
+    const automatic = !saved && !Object.values(flags).some(value => value !== undefined) &&
+      !process.env.WINEPREFIX && !process.env.MAJESTIC_PROTON;
+    if (values.setup || automatic) {
+      if (!values.setup && (values.doctor || !interactive)) {
+        throw new Error("Run with --setup to configure your launcher first.");
+      }
+      const configured = await setup(settings, path, saved !== undefined, interactive && !flags.proton && !flags.winePrefix);
+      if (!configured || values.setup) return;
+      settings = configured;
+    }
+    const launch = linuxLaunch(settings);
+    const result = values.doctor ? await linuxDoctor(launch) :
+      await run({ connect: () => connectLinux(launch), mapPath: launch.mapPath, gta: settings.gta });
+    if (result) console.log(result);
+    return;
+  }
+  if (values.setup || values.config) throw new Error("The setup wizard and config file are available on Linux.");
+  const installation = installationPath(values.launcher);
+  if (!installation) throw new Error("Majestic Launcher install not found. Pass --launcher with its installation folder.");
+  const result = values.doctor ? await doctor(installation) :
+    await run({ connect: () => connect(installation), mapPath: path => path, gta: values.gta });
+  if (result) console.log(result);
+}
+
+await main().catch(error => {
+  console.error(`Majestic TUI: ${errorMessage(error)}`);
+  process.exitCode = 1;
+});
