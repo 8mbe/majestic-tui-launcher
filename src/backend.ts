@@ -31,7 +31,11 @@ export type Server = {
   id: string; name: string; ip: string; branch: string; isTest: boolean;
   players: number; status: "online" | "offline" | "tech-works"; showInLauncher: boolean;
 };
-export type Mod = { id: string; title?: string; categoryTitle?: string; parameters?: { id: string; title?: string; mods: Mod[] }[] };
+type ModVariant = { id: string; title?: string };
+export type Mod = ModVariant & {
+  name?: string;
+  parameters?: (ModVariant & { isBase?: boolean; mods: ModVariant[] })[];
+};
 export type AuthState = { state: string; user?: { nickname?: string }; twoFa?: { challengeId: string; via: string; maskedEmail?: string } };
 export type Captcha = { type: "none" } | { type: "smartcaptcha" | "turnstile"; siteKey: string };
 export type GameState = { kind: string; reason?: string; message?: string; phase?: string; success?: boolean };

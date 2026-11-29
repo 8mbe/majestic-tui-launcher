@@ -70,3 +70,5 @@ bun --smol src/index.ts
 For a custom installation, pass `--launcher "D:\Games\Majestic Launcher"`. Use `--doctor` for the backend check.
 
 Use Up and Down to move, Enter to select, and Escape or Ctrl+C to go back. Type to filter servers and mods. Sign-in uses the default browser for Majestic's CAPTCHA when required. Windows DPAPI protects the TUI session in a separate profile under `%LOCALAPPDATA%\Majestic TUI` inside Windows or the compatibility prefix. Game files and installed mods use Majestic's normal locations.
+
+In **Mods**, open a pack to browse its mods. Open a mod with variations to pick which variation to install or remove.

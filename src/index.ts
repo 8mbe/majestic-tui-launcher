@@ -183,16 +183,28 @@ async function servers(app: Backend, ui: Terminal) {
   return action !== undefined && play(app, ui, server, action === "verify");
 }
 
-function flattenMods(catalog: Mod[]) {
-  return catalog.flatMap(mod => {
-    const name = mod.title || mod.id;
-    return mod.parameters?.length ? mod.parameters.flatMap(variant => {
-      const label = variant.title ? `${name} / ${variant.title}` : name;
-      return variant.mods.length
-        ? variant.mods.map(child => ({ id: child.id, label: `${label} / ${child.title || child.id}` }))
-        : [{ id: variant.id, label }];
-    }) : [{ id: mod.id, label: name }];
+type ModGroup = { kind: "pack" | "variations"; id: string; label: string; children: ModEntry[] };
+type ModEntry = ModGroup | { kind: "mod"; id: string; label: string };
+
+function modCatalog(catalog: Mod[]): ModEntry[] {
+  return catalog.map(mod => {
+    const label = mod.name || mod.title || mod.id;
+    if (!mod.parameters?.length) return { kind: "mod", id: mod.id, label };
+    const children = mod.parameters.map((part): ModEntry => {
+      const title = part.title || (part.isBase ? "Base mod" : part.id);
+      if (!part.mods.length) return { kind: "mod", id: part.id, label: title };
+      return {
+        kind: "variations", id: part.id, label: title,
+        children: part.mods.map(variant => ({ kind: "mod", id: variant.id, label: variant.title || variant.id })),
+      };
+    });
+    return { kind: "pack", id: mod.id, label, children };
   });
+}
+
+function* modEntries(entry: ModEntry): Generator<ModEntry> {
+  yield entry;
+  if (entry.kind !== "mod") for (const child of entry.children) yield* modEntries(child);
 }
 
 async function mods(app: Backend, ui: Terminal) {
@@ -200,21 +212,49 @@ async function mods(app: Backend, ui: Terminal) {
   await app.assertOfficialLauncherClosed();
   ui.status("Mods", "Reading the mod catalog and local install list…");
   await app.initializeMods();
-  const catalog = await app.invoke<Mod[]>("mods:refresh-catalog");
-  const choices = new Map(flattenMods(catalog).map(entry => [entry.id, entry.label]));
-  let notice = catalog.length ? "" : "No catalog entries returned. Installed mods are listed below.";
+  const catalog = modCatalog(await app.invoke<Mod[]>("mods:refresh-catalog"));
+  const catalogIds = new Set(catalog.flatMap(entry => [...modEntries(entry)].map(item => item.id)));
+  const path: ModGroup[] = [];
+  let notice = "";
   while (true) {
     const installed = await app.invoke<{ id: string }[]>("mods:list-installed");
     const ids = new Set(installed.map(mod => mod.id));
-    const rows = new Map([...choices, ...installed.filter(mod => !choices.has(mod.id)).map(mod => [mod.id, mod.id] as const)]);
-    const choice = await ui.choose("Mods", [
-      { value: { id: "", label: "" }, label: "Check and apply mod updates" },
-      ...[...rows].map(([id, label]) => ({ value: { id, label }, label, detail: ids.has(id) ? "Installed" : id })),
-    ], { filter: true, message: notice });
-    if (!choice) return;
+    const current = path.at(-1);
+    const entries: ModEntry[] = current
+      ? [...current.children]
+      : [...catalog, ...[...ids].filter(id => !catalogIds.has(id)).map((id): ModEntry => ({ kind: "mod", id, label: id }))];
+    if (current && ids.has(current.id) && !entries.some(entry => [...modEntries(entry)].some(item => item.kind === "mod" && item.id === current.id))) {
+      entries.unshift({ kind: "mod", id: current.id, label: `${current.label} (installed copy)` });
+    }
+    const title = ["Mods", ...path.map(entry => entry.label)].join(" / ");
+    const choice = await ui.choose<ModEntry | "update">(title, [
+      ...(!current ? [{ value: "update" as const, label: "Check and apply mod updates" }] : []),
+      ...entries.map(entry => {
+        if (entry.kind === "mod") {
+          return { value: entry, label: entry.label, detail: ids.has(entry.id) ? "Installed" : undefined, keywords: entry.id };
+        }
+        const nested = [...modEntries(entry)];
+        const installedCount = new Set(nested.filter(item => ids.has(item.id)).map(item => item.id)).size;
+        const items = entry.kind === "pack" ? "mods" : "variations";
+        const count = entry.children.length;
+        const noun = count === 1 ? items.slice(0, -1) : items;
+        const detail = `${entry.kind === "pack" ? "Pack · " : ""}${count} ${noun}${installedCount ? ` · ${installedCount} installed` : ""}`;
+        return { value: entry, label: entry.label, detail, keywords: nested.map(item => `${item.label} ${item.id}`).join(" ") };
+      }),
+    ], { filter: true, message: notice || (!catalog.length ? "No catalog entries returned. Reopen Mods to refresh." : "") });
+    if (!choice) {
+      if (!path.pop()) return;
+      notice = "";
+      continue;
+    }
+    if (choice !== "update" && choice.kind !== "mod") {
+      path.push(choice);
+      notice = "";
+      continue;
+    }
     await app.assertOfficialLauncherClosed();
     if (await app.invoke("game:is-process-alive")) throw new Error("Close GTA V before managing mods.");
-    if (!choice.id) {
+    if (choice === "update") {
       ui.status("Mods", "Checking installed mods for updates…");
       const result = await app.invoke<{ updated: string[]; removed: string[]; failed: unknown[] }>("mods:check-and-update");
       notice = `${result.updated.length} updated, ${result.removed.length} removed, ${result.failed.length} failed.`;

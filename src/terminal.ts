@@ -3,7 +3,7 @@ import { stdin, stdout } from "node:process";
 import { stripVTControlCharacters } from "node:util";
 
 type Key = { name?: string; ctrl?: boolean; meta?: boolean };
-type Row<T> = { value: T; label: string; detail?: string };
+type Row<T> = { value: T; label: string; detail?: string; keywords?: string };
 
 export function clean(text: string) {
   return stripVTControlCharacters(text).replace(/[\x00-\x1f\x7f-\x9f]/g, " ");
@@ -60,7 +60,10 @@ export class Terminal {
   choose<T>(title: string, rows: Row<T>[], { filter = false, message = "", empty = "Nothing to show." } = {}) {
     let selected = 0;
     let query = "";
-    const matching = () => rows.filter(row => !filter || `${row.label} ${row.detail ?? ""}`.toLowerCase().includes(query.toLowerCase()));
+    const matching = () => {
+      const term = query.toLowerCase();
+      return rows.filter(row => !filter || `${row.label} ${row.detail ?? ""} ${row.keywords ?? ""}`.toLowerCase().includes(term));
+    };
     const draw = () => {
       const visible = matching();
       const max = Math.max(1, (stdout.rows || 24) - 7 - (filter ? 2 : 0) - (message ? 2 : 0));
