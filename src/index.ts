@@ -331,42 +331,75 @@ async function updates(ui: Terminal) {
   });
 }
 
-type Startup = { connect(): Promise<Backend>; mapPath(path: string): string; gta?: string };
+type Startup = {
+  connect(): Promise<Backend>;
+  mapPath(path: string): string;
+  gta?: string;
+  prefix?: { path: string; stop(onForce: () => void): Promise<"already-stopped" | "stopped" | "killed"> };
+};
 
 async function run(startup: Startup) {
   const ui = new Terminal();
+  const prefix = process.platform === "linux" ? startup.prefix : undefined;
   let app: Backend | undefined;
-  try {
+  const getBackend = async () => {
+    if (app) return app;
     ui.status("Launcher", "Verifying the installed Majestic backend…");
-    app = await startup.connect();
-    if (startup.gta) {
-      const result = await app.invoke<Result<void>>("gameinstall:set-path", { path: startup.mapPath(startup.gta), source: "custom" });
-      if (!result.ok) throw new Error(`Could not use the specified GTA V Legacy folder (${result.reason ?? "invalid folder"}).`);
+    const connected = await startup.connect();
+    try {
+      if (startup.gta) {
+        const result = await connected.invoke<Result<void>>("gameinstall:set-path", { path: startup.mapPath(startup.gta), source: "custom" });
+        if (!result.ok) throw new Error(`Could not use the specified GTA V Legacy folder (${result.reason ?? "invalid folder"}).`);
+      }
+    } catch (error) {
+      await connected.close().catch(() => {});
+      throw error;
     }
+    return app = connected;
+  };
+  try {
+    if (!prefix) await getBackend();
     let notice = "";
     while (true) {
-      const account = await app.invoke<AuthState>("auth:get-state");
+      const account = await app?.invoke<AuthState>("auth:get-state");
+      const accountLabel = account ? (account.state === "signed-in" ? "Sign out" : "Sign in") : "Majestic ID";
       const action = await ui.choose("Launcher", [
         { value: "servers", label: "Play · Servers" },
         { value: "mods", label: "Mods" },
         { value: "files", label: "Game files" },
         { value: "updates", label: "Launcher updates" },
-        { value: "account", label: account.state === "signed-in" ? "Sign out" : "Sign in", detail: account.user?.nickname || "Majestic ID" },
+        { value: "account", label: accountLabel, detail: account?.user?.nickname },
+        ...(prefix ? [{ value: "stop-prefix", label: "Stop Wine prefix" }] : []),
         { value: "quit", label: "Quit" },
       ], { message: notice });
       if (action === undefined || action === "quit") return;
       notice = "";
       try {
-        if (action === "servers" && await servers(app, ui)) return "GTA V started. Majestic TUI exited.";
-        if (action === "mods") await mods(app, ui);
-        if (action === "files") await files(app, ui, startup.mapPath);
-        if (action === "updates") await updates(ui);
+        if (action === "stop-prefix" && prefix) {
+          const confirm = await ui.choose("Stop Wine prefix", [{ value: true, label: "Stop all apps", detail: prefix.path }],
+            { message: "Apps still running after 10 seconds will be forced to close." });
+          if (!confirm) continue;
+          ui.status("Stop Wine prefix", "Waiting for apps to close…");
+          void app?.close().catch(() => {});
+          app = undefined;
+          const result = await prefix.stop(() => ui.status("Stop Wine prefix", "Force-stopping the prefix…"));
+          notice = result === "killed" ? "Wine prefix force-stopped." :
+            result === "already-stopped" ? "Wine prefix was already stopped." : "Wine prefix stopped.";
+          continue;
+        }
+        if (action === "updates") { await updates(ui); continue; }
+        const backend = await getBackend();
+        if (action === "servers" && await servers(backend, ui)) return "GTA V started. Majestic TUI exited.";
+        if (action === "mods") await mods(backend, ui);
+        if (action === "files") await files(backend, ui, startup.mapPath);
         if (action === "account") {
-          if (account.state === "signed-in") {
+          const current = account ?? await backend.invoke<AuthState>("auth:get-state");
+          if (current.state === "signed-in") {
+            if (!account && !await ui.choose("Majestic ID", [{ value: true, label: "Sign out" }])) continue;
             ui.status("Majestic ID", "Signing out…");
-            await app.invoke("auth:logout");
+            await backend.invoke("auth:logout");
             notice = "Signed out.";
-          } else if (await signIn(app, ui)) notice = "Signed in.";
+          } else if (await signIn(backend, ui)) notice = "Signed in.";
         }
       } catch (error) { notice = errorMessage(error); }
     }
@@ -434,7 +467,12 @@ Game operations use the verified Majestic Launcher 6.3.19 or 6.3.20 CIS backend.
     }
     const launch = linuxLaunch(settings);
     const result = values.doctor ? await linuxDoctor(launch) :
-      await run({ connect: () => connectLinux(launch), mapPath: launch.mapPath, gta: settings.gta });
+      await run({
+        connect: () => connectLinux(launch),
+        mapPath: launch.mapPath,
+        gta: settings.gta,
+        prefix: { path: launch.cwd, stop: launch.stopPrefix },
+      });
     if (result) console.log(result);
     return;
   }

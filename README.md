@@ -38,6 +38,8 @@ bun src/index.ts --setup \
 
 Use `--launcher` to locate a custom Majestic install and `--steam-root` for a custom Steam install. The Linux TUI translates host paths through the prefix's drive mappings. After setup, run `bun src/index.ts --doctor` to check the backend, its native addon, and session encryption.
 
+Choose **Stop Wine prefix** to close the apps in the configured prefix. If the prefix is still running after 10 seconds, the launcher force-stops it.
+
 With 7-Zip available, this command can prepare a copy of the required files beside an existing installation. Pass the printed `--launcher` path when opening the TUI.
 
 ```sh

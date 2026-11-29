@@ -105,7 +105,56 @@ export function linuxLaunch(options: LinuxOptions) {
     command: [...runner, mapPath(windowsBun), "--smol", worker, installation],
     env,
     cwd: prefix,
+    stopPrefix: (onForce: () => void) => stopPrefix(prefix, runner, env, onForce),
   };
+}
+
+async function stopPrefix(prefix: string, runner: string[], env: NodeJS.ProcessEnv, onForce: () => void) {
+  const [wine, protonVerb] = runner;
+  const proton = protonVerb === "run";
+  const winePath = proton ? realpathSync(wine) : Bun.which(wine);
+  if (!winePath) throw new Error(`Wine executable not found: ${wine}`);
+  const server = proton
+    ? ["files", "dist"].map(layout => join(dirname(winePath), layout, "bin", "wineserver")).find(existsSync)
+    : env.WINESERVER ?? join(dirname(winePath), "wineserver");
+  if (!server || !Bun.which(server)) throw new Error("Could not find the wineserver for the configured Wine or Proton build.");
+
+  const options = {
+    env: { ...env, WINEPREFIX: prefix },
+    cwd: prefix,
+    stdin: "ignore",
+    stdout: "ignore",
+    stderr: "pipe",
+  } as const;
+  async function runServer(arg: string, signal: AbortSignal) {
+    const child = Bun.spawn([server!, arg], { ...options, signal });
+    const [code, stderr] = await Promise.all([child.exited, new Response(child.stderr).text()]);
+    if (signal.aborted) return undefined;
+    if (code !== 0 && (code !== 1 || arg === "-w" || stderr.trim())) {
+      throw new Error(stderr.trim() || `wineserver ${arg} failed with exit code ${code}.`);
+    }
+    return code;
+  }
+
+  // Signal zero checks the wineserver for this prefix without starting it.
+  const running = await runServer("-k0", AbortSignal.timeout(5_000));
+  if (running === undefined) throw new Error("Timed out checking whether the Wine prefix is running.");
+  if (running === 1) return "already-stopped";
+
+  const shutdown = Bun.spawn([wine, ...(proton ? ["runinprefix"] : []), "wineboot.exe", "--end-session", "--shutdown"],
+    { ...options, stderr: "ignore" });
+  try {
+    if (await runServer("-w", AbortSignal.timeout(10_000)) === 0) return "stopped";
+  } finally {
+    if (shutdown.exitCode === null) shutdown.kill();
+  }
+
+  onForce();
+  const killed = await runServer("-k9", AbortSignal.timeout(5_000));
+  if (killed === undefined || await runServer("-w", AbortSignal.timeout(5_000)) !== 0) {
+    throw new Error("The Wine prefix did not stop.");
+  }
+  return killed === 0 ? "killed" : "stopped";
 }
 
 type Launch = ReturnType<typeof linuxLaunch>;
