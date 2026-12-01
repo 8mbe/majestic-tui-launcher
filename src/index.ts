@@ -402,13 +402,12 @@ async function run(startup: Startup) {
     let notice = "";
     while (true) {
       const account = await app?.invoke<AuthState>("auth:get-state");
-      const accountLabel = account ? (account.state === "signed-in" ? "Sign out" : "Sign in") : "Majestic ID";
       const action = await ui.choose("Launcher", [
         { value: "servers", label: "Play · Servers" },
         { value: "mods", label: "Mods" },
         { value: "files", label: "Game files" },
         { value: "updates", label: "Launcher updates" },
-        { value: "account", label: accountLabel, detail: account?.user?.nickname },
+        { value: "account", label: "Majestic ID", detail: account?.user?.nickname },
         ...(prefix ? [{ value: "stop-prefix", label: "Stop Wine prefix" }] : []),
         { value: "quit", label: "Quit" },
       ], { message: notice });
@@ -434,8 +433,16 @@ async function run(startup: Startup) {
         if (action === "files") await files(backend, ui, startup.mapPath);
         if (action === "account") {
           const current = account ?? await backend.invoke<AuthState>("auth:get-state");
+          const accountAction = await ui.choose("Majestic ID", [
+            { value: "session", label: current.state === "signed-in" ? "Sign out" : "Sign in" },
+            { value: "site", label: "Go to Majestic ID site" },
+          ]);
+          if (accountAction === undefined) continue;
+          if (accountAction === "site") {
+            await openUrl("https://id.majestic-rp.ru/");
+            continue;
+          }
           if (current.state === "signed-in") {
-            if (!account && !await ui.choose("Majestic ID", [{ value: true, label: "Sign out" }])) continue;
             ui.status("Majestic ID", "Signing out…");
             await backend.invoke("auth:logout");
             notice = "Signed out.";
