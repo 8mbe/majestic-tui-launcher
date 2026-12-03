@@ -7,18 +7,38 @@ import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { configure, exeName, invoke, safeStorage, subscribe } from "./runtime";
 
+// Minified identifiers that 6.3.19 and 6.3.20 share. Each build overrides the ones that differ.
+const legacyNames = {
+  startup: "ny", sentry: "Rt", log: "me", zip: "od", require: "ad", addon: "Cp", services: "hm", operations: "Fw",
+};
 const builds = {
   "6.3.19": {
     asar: "e07c69cbf71a957472866f1977234ef61f7df1736f192a816ce3f15222bfabde",
     patcher: "4ca34ef11066a161fc97d48f5f09364945bddfb333483c12d1a3c4e577b81d63",
+    ...legacyNames,
     dns: "Vo",
     store: "Sc",
   },
   "6.3.20": {
     asar: "3c588a7c90ed5036581d9a161a84fd3ced77bb78dfbc794360ca8aad70c43598",
     patcher: "cd5cd0a95039ff679307d948cd3ad178c8aabd33399f7f6515b57bfec9fe5b07",
+    ...legacyNames,
     dns: "qo",
     store: "bc",
+  },
+  "6.3.25": {
+    asar: "b8b09cc07056afd44fceb094113d5c69fafc2357c468d8749962daad672efc7a",
+    patcher: "d821477220fb2b6b0af23c4c03a3390692d9bda673db2f9aec6e81c8a8386c28",
+    startup: "Ly",
+    dns: "ac",
+    sentry: "Tt",
+    log: "ye",
+    store: "Mc",
+    zip: "Sd",
+    require: "vd",
+    addon: "Xp",
+    services: "Om",
+    operations: "oy",
   },
 };
 type Build = (typeof builds)[keyof typeof builds];
@@ -110,21 +130,21 @@ function swap(source: string, from: string, to: string) {
 
 async function prepare(archive: Archive, scratch: string, addonPath: string, build: Build) {
   const entry = archive.text("out/main/index.js");
-  const boundary = `ny();${build.dns}("ipv4first");`;
+  const boundary = `${build.startup}();${build.dns}("ipv4first");`;
   const end = entry.indexOf(boundary);
   if (end < 0 || end !== entry.lastIndexOf(boundary)) throw new Error("Backend startup layout changed.");
   const runtimeUrl = JSON.stringify(pathToFileURL(fileURLToPath(new URL("./runtime.ts", import.meta.url))).href);
   let source = swap(entry.slice(0, end), 'from"electron"', `from${runtimeUrl}`);
-  source = swap(source, 'import*as Rt from"@sentry/electron/main";', `import{ sentry as Rt }from${runtimeUrl};`);
-  source = swap(source, 'import me from"electron-log/main";', `import{ log as me }from${runtimeUrl};`);
+  source = swap(source, `import*as ${build.sentry} from"@sentry/electron/main";`, `import{ sentry as ${build.sentry} }from${runtimeUrl};`);
+  source = swap(source, `import ${build.log} from"electron-log/main";`, `import{ log as ${build.log} }from${runtimeUrl};`);
   source = swap(source, `import ${build.store} from"electron-store";`, `import{ Store as ${build.store} }from${runtimeUrl};`);
   source = swap(source, 'from"electron-updater"', `from${runtimeUrl}`);
-  source = swap(source, '{ZipArchive:od}=ad("archiver")', `{ZipArchive:od}=await import(${runtimeUrl})`);
+  source = swap(source, `{ZipArchive:${build.zip}}=${build.require}("archiver")`, `{ZipArchive:${build.zip}}=await import(${runtimeUrl})`);
   source = swap(source, 'from"zod"', 'from"./zod/index.js"');
   source = swap(source, 'from"xxhash-wasm"', 'from"./xxhash-wasm.mjs"');
   source = swap(source, 'from"@vscode/sudo-prompt"', 'from"./sudo-prompt.cjs"');
-  source = swap(source, 'Cp("majestic-patcher")', `Cp(${JSON.stringify(addonPath)})`);
-  source += '\nexport { hm as createServices, Fw as registerOperations };\n';
+  source = swap(source, `${build.addon}("majestic-patcher")`, `${build.addon}(${JSON.stringify(addonPath)})`);
+  source += `\nexport { ${build.services} as createServices, ${build.operations} as registerOperations };\n`;
 
   const worker = swap(
     archive.text("out/main/patcherWorker.js"),

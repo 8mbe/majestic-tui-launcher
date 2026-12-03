@@ -7,7 +7,7 @@ import { Buffer } from "node:buffer";
 import { dlopen, ptr, read, toArrayBuffer } from "bun:ffi";
 import { Readable } from "node:stream";
 
-export const version = "6.3.20";
+export const version = "6.3.25";
 export const exeName = "Majestic Launcher.exe";
 
 let paths: { installation: string; profile: string; roaming: string; backendVersion: string };

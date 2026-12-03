@@ -57,7 +57,7 @@ bun src/index.ts --check-updates
 bun src/index.ts --download-update "$HOME/Downloads"
 ```
 
-Installers are saved for manual installation. The game backend adapter supports the verified 6.3.19 and 6.3.20 CIS releases. Newer releases need a compatibility check before the TUI can load them.
+Installers are saved for manual installation. The game backend adapter supports the verified 6.3.19, 6.3.20, and 6.3.25 CIS releases. Newer releases need a compatibility check before the TUI can load them.
 
 ## Run on Windows
 
