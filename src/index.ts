@@ -122,6 +122,9 @@ async function play(app: Backend, ui: Terminal, server: Server, forceVerify: boo
   if (forceVerify) {
     ui.status(server.name, "Resetting cached file verification…");
     await app.invoke("maintenance:force-reverify");
+    // The backend only asks the game to recheck its resource cache after a crash or failed download.
+    // The TUI exits before crashes are seen, so request the check directly.
+    await app.invoke("storage:set-pref", { key: "settings.needResourceCheckPending", value: server.id });
   }
 
   let state: GameState = { kind: "preflight" };
@@ -178,7 +181,7 @@ async function servers(app: Backend, ui: Terminal) {
   if (server.status !== "online") throw new Error(`${server.name} is currently ${server.status}. Choose an online server.`);
   const action = await ui.choose(server.name, [
     { value: "join", label: "Join", detail: "Check for updates and install required files" },
-    { value: "verify", label: "Verify files and join", detail: "Recheck files without the verification cache" },
+    { value: "verify", label: "Verify files and join", detail: "Recheck launcher files and the game's resource cache" },
   ]);
   return action !== undefined && play(app, ui, server, action === "verify");
 }

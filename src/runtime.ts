@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { EventEmitter } from "node:events";
-import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { Buffer } from "node:buffer";
@@ -179,10 +179,24 @@ export class NsisUpdater { constructor() { throw new Error("Update the backend w
 export class ZipArchive { constructor() { throw new Error("Crash upload is unavailable in the TUI."); } }
 
 const ignore = () => {};
+// Keep the backend's own log in the TUI profile so failed joins can be diagnosed.
+function writeLog(level: string, scope: string, message: unknown, details?: unknown) {
+  if (!paths) return;
+  const extra = details === undefined ? "" : ` ${(() => { try { return JSON.stringify(details); } catch { return String(details); } })()}`;
+  try {
+    mkdirSync(join(paths.profile, "logs"), { recursive: true });
+    appendFileSync(join(paths.profile, "logs", "backend.log"), `[${new Date().toISOString()}] [${level}] [${scope}] ${String(message)}${extra}\n`);
+  } catch {}
+}
 export const log = {
   transports: { file: {}, console: {} },
   initialize: ignore,
-  scope: () => ({ debug: ignore, info: ignore, warn: ignore, error: ignore }),
+  scope: (scope: string) => ({
+    debug: ignore,
+    info: (message: unknown, details?: unknown) => writeLog("info", scope, message, details),
+    warn: (message: unknown, details?: unknown) => writeLog("warn", scope, message, details),
+    error: (message: unknown, details?: unknown) => writeLog("error", scope, message, details),
+  }),
 };
 export const sentry = { init: ignore, captureException: ignore, flush: async () => true };
 export const utilityProcess = {
@@ -193,8 +207,12 @@ export const utilityProcess = {
       stdin: "ignore", stdout: "pipe", stderr: "pipe",
     });
     void child.exited.then(code => messages.emit("exit", code));
+    // Electron emits Buffers, which the backend stringifies as text. Raw Uint8Arrays would print as byte lists.
+    const text = (stream: ReadableStream<Uint8Array>) => Readable.from((async function* () {
+      for await (const chunk of stream) yield Buffer.from(chunk);
+    })());
     return Object.assign(messages, {
-      stdout: Readable.from(child.stdout), stderr: Readable.from(child.stderr),
+      stdout: text(child.stdout), stderr: text(child.stderr),
       postMessage: (data: unknown) => child.send(data), kill: () => child.kill(),
     });
   },
