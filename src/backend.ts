@@ -1,9 +1,9 @@
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, open, rm, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, open, rm, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
-import { dirname, isAbsolute, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { configure, exeName, invoke, safeStorage, subscribe } from "./runtime";
 
@@ -194,6 +194,8 @@ async function assertOfficialLauncherClosed() {
 }
 
 type Maintenance = { init(): Promise<void>; flush(): Promise<void> };
+type HashCache = Maintenance & { indexPath(): string };
+type Patcher = { patchGame(...args: unknown[]): Promise<unknown> };
 type Container = { resolve<T>(name: string): T };
 
 export async function connect(installation: string) {
@@ -207,12 +209,14 @@ export async function connect(installation: string) {
   });
   let scratch: string | undefined;
   let services: Container | undefined;
-  const flush = ["hashCacheService", "gameBaseHashCacheService", "backupMapService"];
+  const hashCaches = ["hashCacheService", "gameBaseHashCacheService"];
+  const flush = [...hashCaches, "backupMapService"];
+  const flushAll = () => Promise.all(flush.map(name => services!.resolve<Maintenance>(name).flush()));
   const close = async () => {
     services?.resolve<{ dispose(): void }>("authService").dispose();
     services?.resolve<{ stop(): void }>("masterlistService").stop();
     try {
-      if (services) await Promise.all(flush.map(name => services!.resolve<Maintenance>(name).flush()));
+      if (services) await flushAll();
     } finally {
       await lock.close();
       await rm(lockPath, { force: true });
@@ -228,14 +232,42 @@ export async function connect(installation: string) {
     const container: Container = backend.createServices();
     services = container;
     backend.registerOperations(container);
+
+    // majestic-client.dll verifies hashMap_v3.json under %APPDATA%\majestic-launcher when joining.
+    // Share the official hash cache location and flush it before launching GTA V.
+    const sharedLauncherDir = join(roaming, "majestic-launcher");
+    const migrateCaches: (() => Promise<void>)[] = [];
+    for (const name of hashCaches) {
+      const cache = container.resolve<HashCache>(name);
+      if (typeof cache.indexPath !== "function") throw new Error(`Backend hash cache layout changed (${name}).`);
+      const originalIndexPath = cache.indexPath.bind(cache);
+      cache.indexPath = () => join(sharedLauncherDir, basename(originalIndexPath()));
+      migrateCaches.push(async () => {
+        const target = cache.indexPath();
+        const legacy = originalIndexPath();
+        if (!existsSync(target) && existsSync(legacy)) {
+          await mkdir(sharedLauncherDir, { recursive: true });
+          await copyFile(legacy, target);
+        }
+      });
+    }
+    const patcher = container.resolve<Patcher>("patcherService");
+    if (typeof patcher.patchGame !== "function") throw new Error("Backend patcher layout changed.");
+    const originalPatchGame = patcher.patchGame.bind(patcher);
+    patcher.patchGame = async (...args) => {
+      await flushAll();
+      return originalPatchGame(...args);
+    };
+
     if (!await invoke<string | null>("project:get")) await invoke("project:set", { project: "majestic" });
     await invoke("storage:set-pref", { key: "settings.locale", value: "en" });
     const session = container.resolve<{ restoreSession(): Promise<AuthState> }>("authService");
     await session.restoreSession();
 
     let storageReady: Promise<unknown> | undefined;
-    const initializeFiles = () => storageReady ??= Promise.all(["gameFolderService", ...flush]
-      .map(name => container.resolve<Maintenance>(name).init())).catch(error => {
+    const initializeFiles = () => storageReady ??= Promise.all(migrateCaches.map(migrate => migrate()))
+      .then(() => Promise.all(["gameFolderService", ...flush].map(name => container.resolve<Maintenance>(name).init())))
+      .catch(error => {
         storageReady = undefined;
         throw error;
       });
