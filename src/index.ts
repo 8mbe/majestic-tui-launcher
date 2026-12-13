@@ -1,10 +1,25 @@
 import { parseArgs } from "node:util";
-import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { homedir, tmpdir } from "node:os";
+import { join, relative, resolve } from "node:path";
 import { connect, doctor, installationPath, type AuthState, type Backend, type Captcha, type GameState, type Mod, type Result, type Server } from "./backend";
 import { solveCaptcha } from "./captcha";
-import { configPath, mergeOptions, readConfig } from "./config";
+import { configPath, dataDirectory, mergeOptions, readConfig } from "./config";
 import { connectLinux, linuxDoctor, linuxLaunch } from "./linux";
+import {
+  defaultOpenIvConfigPathInPrefix,
+  defaultOpenIvConfigPathWindows,
+  defaultOpenIvDirInPrefix,
+  defaultOpenIvDirWindows,
+  ensureOpenIvXdndPreload,
+  executableDirectory,
+  findOpenIvInPrefix,
+  findOpenIvWindows,
+  installOpenIvPackage,
+  launchDetached,
+  runCommand,
+  withLdPreload,
+  type RunCommandResult,
+} from "./openiv";
 import { openUrl } from "./runtime";
 import { setup } from "./setup";
 import { clean, Terminal } from "./terminal";
@@ -210,10 +225,10 @@ function* modEntries(entry: ModEntry): Generator<ModEntry> {
   if (entry.kind !== "mod") for (const child of entry.children) yield* modEntries(child);
 }
 
-async function mods(app: Backend, ui: Terminal) {
+async function majesticMods(app: Backend, ui: Terminal) {
   if (!await requireSignIn(app, ui)) return;
   await app.assertOfficialLauncherClosed();
-  ui.status("Mods", "Reading the mod catalog and local install list…");
+  ui.status("Majestic Mods", "Reading the mod catalog and local install list…");
   await app.initializeMods();
   const catalog = modCatalog(await app.invoke<Mod[]>("mods:refresh-catalog"));
   const catalogIds = new Set(catalog.flatMap(entry => [...modEntries(entry)].map(item => item.id)));
@@ -229,7 +244,7 @@ async function mods(app: Backend, ui: Terminal) {
     if (current && ids.has(current.id) && !entries.some(entry => [...modEntries(entry)].some(item => item.kind === "mod" && item.id === current.id))) {
       entries.unshift({ kind: "mod", id: current.id, label: `${current.label} (installed copy)` });
     }
-    const title = ["Mods", ...path.map(entry => entry.label)].join(" / ");
+    const title = ["Majestic Mods", ...path.map(entry => entry.label)].join(" / ");
     const choice = await ui.choose<ModEntry | "update">(title, [
       ...(!current ? [{ value: "update" as const, label: "Check and apply mod updates" }] : []),
       ...entries.map(entry => {
@@ -244,7 +259,7 @@ async function mods(app: Backend, ui: Terminal) {
         const detail = `${entry.kind === "pack" ? "Pack · " : ""}${count} ${noun}${installedCount ? ` · ${installedCount} installed` : ""}`;
         return { value: entry, label: entry.label, detail, keywords: nested.map(item => `${item.label} ${item.id}`).join(" ") };
       }),
-    ], { filter: true, message: notice || (!catalog.length ? "No catalog entries returned. Reopen Mods to refresh." : "") });
+    ], { filter: true, message: notice || (!catalog.length ? "No catalog entries returned. Reopen Majestic Mods to refresh." : "") });
     if (!choice) {
       if (!path.pop()) return;
       notice = "";
@@ -258,7 +273,7 @@ async function mods(app: Backend, ui: Terminal) {
     await app.assertOfficialLauncherClosed();
     if (await app.invoke("game:is-process-alive")) throw new Error("Close GTA V before managing mods.");
     if (choice === "update") {
-      ui.status("Mods", "Checking installed mods for updates…");
+      ui.status("Majestic Mods", "Checking installed mods for updates…");
       const result = await app.invoke<{ updated: string[]; removed: string[]; failed: unknown[] }>("mods:check-and-update");
       notice = `${result.updated.length} updated, ${result.removed.length} removed, ${result.failed.length} failed.`;
       continue;
@@ -272,6 +287,87 @@ async function mods(app: Backend, ui: Terminal) {
       notice = result.ok ? `${choice.label} ${operation === "Install" ? "installed" : "removed"}.`
         : result.message ?? result.reason ?? "The mod operation failed.";
     } finally { off(); }
+  }
+}
+
+type OpenIvHost = {
+  find(): string | undefined;
+  installDir(): string;
+  configXmlPath(): string;
+  windowsInstallDir(): string;
+  winePrefix?: string;
+  displayPath(path: string): string;
+  open(path: string): Promise<void>;
+  runWindowsCommand(args: string[], signal?: AbortSignal): Promise<RunCommandResult>;
+  inWinePrefix: boolean;
+};
+
+async function installOpenIv(ui: Terminal, openIv: OpenIvHost) {
+  ui.status("OpenIV", "Checking latest OpenIV release…", "Esc Cancel");
+  let lastProgress = 0;
+  const installed = await ui.cancellable(async signal => {
+    try {
+      return await installOpenIvPackage(openIv.installDir(), signal, {
+        onStage: stage => ui.status("OpenIV", stage, "Esc Cancel"),
+        onProgress: (bytes, total) => {
+          if (Date.now() - lastProgress < 125 && bytes !== total) return;
+          lastProgress = Date.now();
+          const status = bytes === total
+            ? "Verifying OpenIV package checksum…"
+            : progressText({ fraction: bytes / total, bytesTotal: total, bytesDownloaded: bytes });
+          ui.status("OpenIV", status, "Esc Cancel");
+        },
+      }, {
+        windowsInstallDir: openIv.windowsInstallDir(),
+        configXmlPath: openIv.configXmlPath(),
+        winePrefix: openIv.winePrefix,
+        runWindowsCommand: openIv.runWindowsCommand,
+      });
+    } catch (error) {
+      if (signal.aborted) return undefined;
+      throw error;
+    }
+  });
+  if (!installed) return "OpenIV installation cancelled.";
+  return `OpenIV ${installed.version} installed.`;
+}
+
+async function modsMenu(getBackend: () => Promise<Backend>, ui: Terminal, openIv: OpenIvHost) {
+  let notice = "";
+  while (true) {
+    const installedPath = openIv.find();
+    const choice = await ui.choose<"majestic" | "open-openiv" | "install-openiv">("Mods", [
+      { value: "majestic", label: "Majestic Mods", detail: "Browse and manage Majestic mod packs" },
+      ...(installedPath
+        ? [{ value: "open-openiv" as const, label: "Open OpenIV", detail: openIv.displayPath(installedPath) }]
+        : [{
+            value: "install-openiv" as const,
+            label: "Install OpenIV",
+            detail: openIv.inWinePrefix ? "Download and install into Wine prefix" : "Download and install OpenIV",
+          }]),
+    ], { message: notice });
+    if (!choice) return;
+    notice = "";
+    try {
+      if (choice === "majestic") {
+        await majesticMods(await getBackend(), ui);
+        continue;
+      }
+      if (choice === "open-openiv") {
+        const currentPath = openIv.find();
+        if (!currentPath) {
+          notice = "OpenIV executable was not found. Install OpenIV first.";
+          continue;
+        }
+        ui.status("OpenIV", openIv.inWinePrefix ? "Starting OpenIV in the Wine prefix…" : "Starting OpenIV…");
+        await openIv.open(currentPath);
+        notice = openIv.inWinePrefix ? "OpenIV started in the Wine prefix." : "OpenIV started.";
+        continue;
+      }
+      notice = await installOpenIv(ui, openIv);
+    } catch (error) {
+      notice = errorMessage(error);
+    }
   }
 }
 
@@ -379,6 +475,7 @@ type Startup = {
   mapPath(path: string): string;
   gta?: string;
   prefix?: { path: string; stop(onForce: () => void): Promise<"already-stopped" | "stopped" | "killed"> };
+  openIv: OpenIvHost;
 };
 
 async function run(startup: Startup) {
@@ -430,9 +527,9 @@ async function run(startup: Startup) {
           continue;
         }
         if (action === "updates") { await updates(ui); continue; }
+        if (action === "mods") { await modsMenu(getBackend, ui, startup.openIv); continue; }
         const backend = await getBackend();
         if (action === "servers" && await servers(backend, ui)) return "GTA V started. Majestic TUI exited.";
-        if (action === "mods") await mods(backend, ui);
         if (action === "files") await files(backend, ui, startup.mapPath);
         if (action === "account") {
           const current = account ?? await backend.invoke<AuthState>("auth:get-state");
@@ -522,6 +619,21 @@ Game operations use the verified Majestic Launcher 6.3.19 or 6.3.20 CIS backend.
         mapPath: launch.mapPath,
         gta: settings.gta,
         prefix: { path: launch.cwd, stop: launch.stopPrefix },
+        openIv: {
+          find: () => findOpenIvInPrefix(launch.cwd),
+          installDir: () => defaultOpenIvDirInPrefix(launch.cwd),
+          configXmlPath: () => defaultOpenIvConfigPathInPrefix(launch.cwd),
+          windowsInstallDir: () =>
+            `C:\\${relative(join(launch.cwd, "drive_c"), defaultOpenIvDirInPrefix(launch.cwd)).replaceAll("/", "\\")}\\`,
+          winePrefix: launch.cwd,
+          displayPath: path => launch.mapPath(path),
+          open: async path => {
+            const preload = await ensureOpenIvXdndPreload(dataDirectory());
+            await launch.openInPrefix(path, preload ? { LD_PRELOAD: withLdPreload(process.env.LD_PRELOAD, preload) } : undefined);
+          },
+          runWindowsCommand: launch.runCommandInPrefix,
+          inWinePrefix: true,
+        },
       });
     if (result) console.log(result);
     return;
@@ -530,7 +642,21 @@ Game operations use the verified Majestic Launcher 6.3.19 or 6.3.20 CIS backend.
   const installation = installationPath(values.launcher);
   if (!installation) throw new Error("Majestic Launcher install not found. Pass --launcher with its installation folder.");
   const result = values.doctor ? await doctor(installation) :
-    await run({ connect: () => connect(installation), mapPath: path => path, gta: values.gta });
+    await run({
+      connect: () => connect(installation),
+      mapPath: path => path,
+      gta: values.gta,
+      openIv: {
+        find: () => findOpenIvWindows(),
+        installDir: () => defaultOpenIvDirWindows(),
+        configXmlPath: () => defaultOpenIvConfigPathWindows(),
+        windowsInstallDir: () => defaultOpenIvDirWindows(),
+        displayPath: path => path,
+        open: path => launchDetached(path, [], { cwd: executableDirectory(path, tmpdir()) }),
+        runWindowsCommand: (args, signal) => runCommand(args, { signal }),
+        inWinePrefix: false,
+      },
+    });
   if (result) console.log(result);
 }
 

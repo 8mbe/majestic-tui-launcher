@@ -7,6 +7,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep, win32 } fr
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import type { Backend } from "./backend";
+import { executableDirectory, launchDetached, runCommand, runWithDetachOnAbort, type RunCommandResult, type RunProcessResult } from "./openiv";
 
 export type LinuxOptions = {
   launcher?: string;
@@ -100,12 +101,32 @@ export function linuxLaunch(options: LinuxOptions) {
   } else {
     Object.assign(env, { WINEPREFIX: prefix });
   }
+  const prefixRunner = protonOption ? [runner[0], "runinprefix"] : [runner[0]];
+  const preparePrefixCommand = (exePath: string) => {
+    const windowsPath = /^[a-z]:[\\/]/i.test(exePath);
+    if (!windowsPath && !existsSync(exePath)) throw new Error(`Executable not found: ${exePath}`);
+    if (!protonOption && !Bun.which(prefixRunner[0])) throw new Error(`Wine executable not found: ${prefixRunner[0]}`);
+    const cwd = windowsPath ? prefix : executableDirectory(exePath, prefix);
+    return { command: [...prefixRunner, mapPath(exePath)], cwd };
+  };
   return {
     mapPath,
     command: [...runner, mapPath(windowsBun), "--smol", worker, installation],
     env,
     cwd: prefix,
     stopPrefix: (onForce: () => void) => stopPrefix(prefix, runner, env, onForce),
+    openInPrefix: async (exePath: string, extraEnv?: NodeJS.ProcessEnv) => {
+      const { command, cwd } = preparePrefixCommand(exePath);
+      await launchDetached(command[0], command.slice(1), { env: extraEnv ? { ...env, ...extraEnv } : env, cwd });
+    },
+    runInPrefix: async (exePath: string, signal?: AbortSignal): Promise<RunProcessResult> => {
+      const { command, cwd } = preparePrefixCommand(exePath);
+      return await runWithDetachOnAbort(command, { env, cwd, signal });
+    },
+    runCommandInPrefix: async (args: string[], signal?: AbortSignal): Promise<RunCommandResult> => {
+      if (!protonOption && !Bun.which(prefixRunner[0])) throw new Error(`Wine executable not found: ${prefixRunner[0]}`);
+      return await runCommand([...prefixRunner, ...args], { env, cwd: prefix, signal });
+    },
   };
 }
 
