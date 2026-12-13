@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { EventEmitter, once } from "node:events";
-import { existsSync, readdirSync, realpathSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, readlinkSync, realpathSync, statSync } from "node:fs";
 import { createServer, type Socket } from "node:net";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep, win32 } from "node:path";
@@ -130,15 +130,156 @@ export function linuxLaunch(options: LinuxOptions) {
   };
 }
 
-async function stopPrefix(prefix: string, runner: string[], env: NodeJS.ProcessEnv, onForce: () => void) {
+function resolveReal(path: string) {
+  const absolute = resolve(path);
+  try { return realpathSync(absolute); } catch { return absolute; }
+}
+
+function readProcessStat(pid: number) {
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+    const closeParen = stat.lastIndexOf(")");
+    if (closeParen === -1) return undefined;
+    const fields = stat.slice(closeParen + 2).split(" ");
+    const state = fields[0];
+    const ppid = Number(fields[1]);
+    return { state, ppid: Number.isInteger(ppid) ? ppid : 0 };
+  } catch {
+    return undefined;
+  }
+}
+
+function ancestorPids(startPid: number) {
+  const seen = new Set<number>([startPid]);
+  let current = startPid;
+  while (current > 1) {
+    const info = readProcessStat(current);
+    if (!info || info.ppid <= 0 || seen.has(info.ppid)) break;
+    seen.add(info.ppid);
+    current = info.ppid;
+  }
+  return seen;
+}
+
+function readEnviron(pid: number) {
+  let raw: Buffer;
+  try { raw = readFileSync(`/proc/${pid}/environ`); } catch { return undefined; }
+  const result: Record<string, string> = {};
+  let start = 0;
+  for (let i = 0; i <= raw.length; i++) {
+    if (i < raw.length && raw[i] !== 0) continue;
+    if (i > start) {
+      const entry = raw.subarray(start, i).toString("utf8");
+      const equals = entry.indexOf("=");
+      if (equals > 0) result[entry.slice(0, equals)] = entry.slice(equals + 1);
+    }
+    start = i + 1;
+  }
+  return result;
+}
+
+function readCmdline(pid: number) {
+  try {
+    return readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0").filter(Boolean);
+  } catch {
+    return [];
+  }
+}
+
+type PrefixProcess = { pid: number; isServer: boolean };
+
+function findPrefixProcesses(options: {
+  prefix: string;
+  compatData?: string;
+  winePath: string;
+  serverPath: string;
+  proton: boolean;
+}): PrefixProcess[] {
+  const prefixReal = resolveReal(options.prefix);
+  const compatDataReal = options.compatData ? resolveReal(options.compatData) : undefined;
+  const wineReal = resolveReal(options.winePath);
+  const serverReal = resolveReal(options.serverPath);
+  const protonDir = options.proton ? dirname(wineReal) : undefined;
+  const uid = process.getuid?.();
+  const excluded = ancestorPids(process.pid);
+  const matches: PrefixProcess[] = [];
+
+  for (const entry of readable("/proc")) {
+    if (!/^\d+$/.test(entry)) continue;
+    const pid = Number(entry);
+    if (excluded.has(pid)) continue;
+    if (uid !== undefined) {
+      try { if (statSync(`/proc/${pid}`).uid !== uid) continue; } catch { continue; }
+    }
+    const stat = readProcessStat(pid);
+    if (!stat || stat.state === "Z" || stat.state === "X") continue;
+    const environ = readEnviron(pid);
+    if (!environ) continue;
+
+    const envPrefix = environ.WINEPREFIX ? resolveReal(environ.WINEPREFIX) : undefined;
+    const envCompat = environ.STEAM_COMPAT_DATA_PATH ? resolveReal(environ.STEAM_COMPAT_DATA_PATH) : undefined;
+    const matchesEnv = envPrefix !== undefined
+      ? envPrefix === prefixReal
+      : envCompat !== undefined
+        ? (compatDataReal !== undefined ? envCompat === compatDataReal : resolveReal(join(envCompat, "pfx")) === prefixReal)
+        : undefined;
+    if (matchesEnv === false) continue;
+
+    let exeLink: string;
+    try { exeLink = readlinkSync(`/proc/${pid}/exe`).replace(/ \(deleted\)$/, ""); } catch { continue; }
+    const exeBase = basename(exeLink);
+    const exeReal = resolveReal(exeLink);
+
+    const isServer = exeBase === "wineserver" || exeReal === serverReal;
+    const isWineBinary = isServer ||
+      /^wine(64)?(-preloader)?$/i.test(exeBase) ||
+      (!options.proton && exeReal === wineReal) ||
+      (protonDir !== undefined && (exeReal.startsWith(join(protonDir, "files") + sep) || exeReal.startsWith(join(protonDir, "dist") + sep)));
+
+    if (isWineBinary) {
+      if (matchesEnv === true || resolveReal(join(environ.HOME || homedir(), ".wine")) === prefixReal) {
+        matches.push({ pid, isServer });
+      }
+      continue;
+    }
+
+    if (matchesEnv === true && (exeBase === "proton" || /^python(?:\d+(?:\.\d+)*)?$/i.test(exeBase))) {
+      const args = readCmdline(pid);
+      const isProton = exeBase === "proton" ||
+        args.slice(1, 4).some(arg => arg && !arg.startsWith("-") && (basename(arg) === "proton" || (options.proton && resolveReal(arg) === wineReal)));
+      if (isProton) matches.push({ pid, isServer: false });
+    }
+  }
+  return matches;
+}
+
+async function waitForProcessesToExit(listProcesses: () => PrefixProcess[], timeoutMs: number) {
+  const deadline = Date.now() + timeoutMs;
+  while (true) {
+    if (listProcesses().length === 0) return true;
+    if (Date.now() >= deadline) return false;
+    await Bun.sleep(100);
+  }
+}
+
+export async function stopPrefix(prefix: string, runner: string[], env: NodeJS.ProcessEnv, onForce: () => void) {
   const [wine, protonVerb] = runner;
   const proton = protonVerb === "run";
   const winePath = proton ? realpathSync(wine) : Bun.which(wine);
   if (!winePath) throw new Error(`Wine executable not found: ${wine}`);
   const server = proton
     ? ["files", "dist"].map(layout => join(dirname(winePath), layout, "bin", "wineserver")).find(existsSync)
-    : env.WINESERVER ?? join(dirname(winePath), "wineserver");
+    : [env.WINESERVER, join(dirname(winePath), "wineserver"), join(dirname(resolveReal(winePath)), "wineserver")]
+        .find((candidate): candidate is string => Boolean(candidate) && Boolean(Bun.which(candidate!)));
   if (!server || !Bun.which(server)) throw new Error("Could not find the wineserver for the configured Wine or Proton build.");
+
+  const listProcesses = () => findPrefixProcesses({
+    prefix,
+    compatData: env.STEAM_COMPAT_DATA_PATH,
+    winePath,
+    serverPath: server,
+    proton,
+  });
 
   const options = {
     env: { ...env, WINEPREFIX: prefix },
@@ -160,22 +301,64 @@ async function stopPrefix(prefix: string, runner: string[], env: NodeJS.ProcessE
   // Signal zero checks the wineserver for this prefix without starting it.
   const running = await runServer("-k0", AbortSignal.timeout(5_000));
   if (running === undefined) throw new Error("Timed out checking whether the Wine prefix is running.");
-  if (running === 1) return "already-stopped";
+  if (running === 1 && listProcesses().length === 0) return "already-stopped";
 
-  const shutdown = Bun.spawn([wine, ...(proton ? ["runinprefix"] : []), "wineboot.exe", "--end-session", "--shutdown"],
-    { ...options, stderr: "ignore" });
-  try {
-    if (await runServer("-w", AbortSignal.timeout(10_000)) === 0) return "stopped";
-  } finally {
-    if (shutdown.exitCode === null) shutdown.kill();
+  if (running === 0) {
+    const shutdown = Bun.spawn(
+      [wine, ...(proton ? ["runinprefix"] : []), "wineboot.exe", "--end-session", "--shutdown", "--force"],
+      { ...options, stderr: "ignore" },
+    );
+    let stoppedCleanly = false;
+    try {
+      if (await runServer("-w", AbortSignal.timeout(10_000)) === 0) {
+        stoppedCleanly = await waitForProcessesToExit(listProcesses, 1_500);
+      }
+    } finally {
+      if (shutdown.exitCode === null) shutdown.kill();
+    }
+    if (stoppedCleanly && await runServer("-k0", AbortSignal.timeout(2_000)) === 1) return "stopped";
   }
 
   onForce();
-  const killed = await runServer("-k9", AbortSignal.timeout(5_000));
-  if (killed === undefined || await runServer("-w", AbortSignal.timeout(5_000)) !== 0) {
+  // wineserver -k sends SIGINT first so wineserver kills all client processes before exiting.
+  // Passing -k9 would SIGKILL only wineserver itself and leave its client processes running.
+  const killed = await runServer("-k", AbortSignal.timeout(10_000));
+  if (killed === 0) {
+    await runServer("-w", AbortSignal.timeout(5_000));
+  }
+  const exitedAfterKill = await waitForProcessesToExit(listProcesses, 500);
+  let killedRemaining = false;
+  if (!exitedAfterKill || killed === undefined || await runServer("-k0", AbortSignal.timeout(2_000)) !== 1) {
+    const deadline = Date.now() + 5_000;
+    while (Date.now() < deadline) {
+      const remaining = listProcesses();
+      if (remaining.length > 0) {
+        killedRemaining = true;
+        // Kill client/wrapper processes first, then wineserver if still present.
+        for (const proc of remaining) {
+          if (proc.isServer) continue;
+          try { process.kill(proc.pid, "SIGKILL"); } catch {}
+        }
+        for (const proc of remaining) {
+          if (!proc.isServer) continue;
+          try { process.kill(proc.pid, "SIGKILL"); } catch {}
+        }
+      }
+      const serverState = await runServer("-k0", AbortSignal.timeout(1_000));
+      if (serverState === 0) {
+        killedRemaining = true;
+        await runServer("-k", AbortSignal.timeout(2_000));
+      }
+      if (serverState === 1 && listProcesses().length === 0) break;
+      await Bun.sleep(100);
+    }
+  }
+
+  const finalServer = await runServer("-k0", AbortSignal.timeout(5_000));
+  if (finalServer !== 1 || listProcesses().length > 0) {
     throw new Error("The Wine prefix did not stop.");
   }
-  return killed === 0 ? "killed" : "stopped";
+  return killed === 0 || killedRemaining ? "killed" : "stopped";
 }
 
 type Launch = ReturnType<typeof linuxLaunch>;
